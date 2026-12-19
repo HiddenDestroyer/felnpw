@@ -1,0 +1,567 @@
+# hantek-dso2c10: F1C200s machine (QEMU 11.1.4)
+
+Upstream QEMU has no Allwinner suniv (F1C100s/F1C200s) machine; this directory adds it.
+The difference from the `versatilepb` emulator (../README.md): here **the scope's own kernel, its own
+DTB and the NAND dump boot unchanged**. The kernel sees the real SoC's registers: the SPI-NAND
+driver, sun4i-drm, pinctrl, watchdog and UBI/UBIFS go through the same code path as on the scope.
+So anything that writes to the kernel partition (network kernel, `dsomod kernel`) can be tried here
+before it goes to a scope.
+
+## What is modeled
+
+| Block | Address / IRQ | Model |
+|---|---|---|
+| ARM926EJ-S, 64 MiB DRAM | 0x80000000 | QEMU `arm926`, high vectors |
+| SRAM A/D, BROM | 0x0, 0x10000, 0xffff0000 | RAM/ROM (BROM empty) |
+| INTC | 0x1c20400 | `allwinner-suniv-intc` (new): 64 IRQs, mask/enable/force, IRQ+FIQ |
+| CCU | 0x1c20000 | `allwinner-suniv-ccu` (new): register file, PLLs LOCK at once |
+| PIO | 0x1c20800 / 38-40 | `allwinner-suniv-pio` (new): 6 banks, DATA input/output GPIO lines, PD/PE/PF external interrupts (edge/level, function 6) |
+| Timer, WDT | 0x1c20c00 / 13-15, 0x1c20ca0 | upstream A10 PIT + sun6i WDT; WDT reset = machine reset |
+| SPI0, SPI1 | 0x1c05000 / 10, 0x1c06000 / 11 | `allwinner-sun6i-spi` (new): FIFO, burst, DHB, automatic/manual CS |
+| SPI-NAND (SPI0 CS0) | | `spi-nand` (new): default W25N01GV, EF AA 21, 2048+64, 1024 blocks; image = 128 MiB dump. The chip changes with `-global spi-nand.jedec-id=0xc85100 -global spi-nand.oob-size=128` (GD5F1GQ5UExxG) / `0xc8d100` (GD5F1GQ4UExxG) |
+| Measurement FPGA (SPI1 CS1 / CS0) | PE5, PE6, PE7 | `hantek-dso-fpga-cfg` + `hantek-dso-fpga` (new): Gowin SSPI configuration (IDCODE, bitstream, CONF_DONE), phoenix's register protocol, test signals for measurement memory reads: time base, edge trigger, calibrated front end (V/div, position, DC/AC/GND), single/dual channel (below) |
+| TWI0 | 0x1c27000 / 7 | upstream sun6i I2C |
+| Front panel (MSP430, TWI0 0x37) | PE4 | `hantek-dso-kbd` (new): 36 keys + 8 knobs, code queue, PE4 interrupt, LED byte; VNC keyboard and `key` property |
+| EEPROM (24C02, TWI0 0x50) | | upstream `at24c-eeprom`, 256 bytes; **only with `EEPROM=<file>`** (`-M hantek-dso2c10,eeprom=`) (a dump taken from a scope, e.g. the backup UPK's `eeprom.bin`). Without it, 0x50 does not answer, as before |
+| UART0-2 | 0x1c25000.. / 1-3 | 16550, 4-byte register spacing |
+| TCON + DEBE | 0x1c0c000 / 29, 0x1e60000 | `allwinner-suniv-lcd` (new): 60 Hz vblank IRQ, 4 layers → 800x480 console (VNC / screendump); `rb-swap` (on in hantek-dso): swaps red and blue, like the real panel |
+| USB OTG + PHY | 0x1c13000 / 26, 0x1c13400 | `allwinner-suniv-musb` (new): Mentor MUSB, **host role**, sunxi register layout (endpoint window selected with INDEX, no CONFIGDATA → 0xde), ep0 + 5 endpoints, PIO FIFOs; a QEMU USB bus behind it, a single root port. The role comes from the ID/VBUS forcing in the PHY's ISCR (`usb_bord_mount.sh` → `mode = host`). With `USB=<image>` it boots with a usb-storage stick plugged in |
+| the rest (DMA, PWM, MMC, codec...) | | `unimplemented-device`: reads return 0, writes are ignored (visible with `-d unimp`) |
+
+**The U-Boot step is emulated** (`hantek-dso.c`). BROM, SPL and U-Boot are not run. Instead,
+on every reset the machine does what the scope's `bootcmd` does:
+
+* Reads **only 0x300000 bytes** (3 MiB) from NAND 0xf00000, and 0x5000 bytes of DTB from 0xd00000.
+* Checks the uImage magic, the header CRC, the **data CRC** and the ARM/Linux/kernel/uncompressed fields.
+  An image larger than 3 MiB stops with "Bad Data CRC", as in the real U-Boot.
+* Writes `/chosen/bootargs` into the DTB (the U-Boot env, or `APPEND=`).
+* Jumps to the kernel with r2 = DTB.
+
+Result: a watchdog reboot loads the kernel from NAND again, from the start. So a new image written
+to the kernel partition really boots on the next boot. Work that changes the boot partition
+(mtd0: SPL/U-Boot) **cannot be tested** here.
+
+## Usage
+
+```bash
+make suniv-qemu        # build qemu-system-arm (podman, --memory=5g, JOBS=3)
+make suniv-run         # console in this terminal (root, no password), quit with Ctrl-A X
+make suniv-headless    # in the background; console build/suniv/console.log, sockets build/suniv/*.sock
+make suniv-stop
+```
+
+* Screen: `vnc://127.0.0.1:5901` (`VNC=<port>` changes it, `VNC=0` turns it off).
+* `build/suniv/nand.bin` is a copy of the dump; the guest writes to it. `FRESH=1` makes it again
+  from the dump.
+* With `KERNEL=<uImage>`, run.sh first erases the kernel partition with 0xFF and then writes the
+  image (as `dsomod kernel flash` does).
+* `APPEND='...'` changes the kernel command line.
+* `USB=1`: boots with a USB stick plugged in (`build/usb.img`, the FAT32 image that `make usb`
+  writes, holding `../out/*.upk`). Another image: `USB=<file>` (it must be inside the workspace).
+  The guest writes to the image; `make usb` creates the image from scratch. versatilepb uses the
+  same image: do not run both at the same time with `build/usb.img`.
+* `USB_DEBUG=1`: the MUSB model writes every USB transaction to `podman logs dsomod-suniv`
+  (`USB_DEBUG=2`: NAK retries and CSR0 writes too).
+* `USBNET=1`: USB Ethernet (QEMU `usb-net`, CDC ECM in Linux → `cdc_ether`, `usb0`) with
+  QEMU's user-mode network behind it (DHCP 10.0.2.15). The guest's port 22 is at
+  `127.0.0.1:2223` on the host (`SSH=<port>`), port 80 at `127.0.0.1:8080` (`WEB=<port>`), SCPI 5025 at
+  `127.0.0.1:5025` (`SCPI=<port>`). Works only on the network kernel (the stock kernel has no
+  TCP/IP). When given together with `USB=`, a `usb-hub` is put in between: stick 1.1, network 1.2.
+* `HOSTUSB=<vid:pid>`: passes a real USB device plugged into the PC (e.g. the WiFi dongles `0cf3:9271`
+  AR9271, `148f:5370` RT5370) to the scope's USB port with QEMU `usb-host` (libusb). It takes root
+  port 1 and cannot be given together with `USB=`/`USBNET=`: QEMU's `usb-hub` is full speed, and the
+  dongles work only at high speed. While QEMU runs, the device is gone from the PC (its driver is
+  detached and reattaches when QEMU exits). The container is rootless, so the `/dev/bus/usb` node
+  must be writable by the user. Install `suniv/70-dsomod-usb.rules` (udev `uaccess`) once as root:
+  `sudo cp suniv/70-dsomod-usb.rules /etc/udev/rules.d/ && sudo udevadm control --reload`,
+  then unplug and replug the dongle. Only that node is given to the container (`--device`):
+  if the dongle is unplugged and replugged, the node number changes and the emulator must be restarted.
+* `GDB=1234`: QEMU gdbstub on `127.0.0.1:1234` (`gdb -ex 'set architecture arm' -ex
+  'target remote :1234'`). Breakpoints are set by virtual address and hit in every process.
+* `QEMU_EXTRA='...'`: extra arguments for QEMU, e.g. `"-trace usb_msd_* -trace scsi_req_parsed"`.
+
+## Front panel (keypad)
+
+`hantek-dso-kbd` does what the scope's `fpga_i2c_kb.ko` expects:
+
+* Code byte `(point << 1) | released`; a rising edge on PE4 while a code is waiting.
+* The driver reads 128 bytes: `[count, code...]`.
+* One knob step is 4 codes (A and B contacts).
+* A one-byte write sets the LEDs.
+
+The driver reports keys as **EV_KEY 1..36** (1 press / 0 release) and knob steps as **EV_KEY 37..52,
+value 0 only**. The `DSO_KEY_*` names in the driver are left over from another product (AFG3050)
+and do not match this scope. The names below are **what phoenix does with that code**; they were
+found with phoenix's Help screens.
+
+| evdev | Name | Phoenix | VNC |
+|---|---|---|---|
+| 1 | `menu` | closes the side menu | Esc |
+| 2-6 | `f1`..`f5` | side menu buttons (top to bottom) | F1-F5 |
+| 7 | `page` | next page in the menu (1/2 → 2/2) | F6 |
+| 8 | `trigger` | Trigger | t |
+| 9 | `save` | Save/Recall | v |
+| 10 | `acquire` | Acquire | q |
+| 11 | `display` | Display | d |
+| 12 | `horizontal` | Horizontal | h |
+| 13 | `decode` | Decode | o |
+| 14 | `utility` | Utility | u |
+| 15, 16 | `ch1`, `ch2` | CH1, CH2 | 1, 2 |
+| 17 | `math` | Math | m |
+| 18 | `measure` | Measure | e |
+| 19 | `auto` | AutoSet | a |
+| 20 | `single` | Single | s |
+| 21 | `run` | Run/Stop | r, Space |
+| 22 | `force` | Force Trig | f |
+| 23 | `wavegen` | "Signal source not supported" on the 2C10 (2D10: AFG) | w |
+| 24 | `cursor` | Cursor | c |
+| 25 | `key25` | no function in phoenix | – |
+| 26 | `help` | Help | / |
+| 27 | `usb` | Save to USB | p |
+| 28 | `default` | Default setup | x |
+| 29-36 | `ch1pos.push`, `ch2pos.push`, `hpos.push`, `level.push`, `multi.push`, `ch1scale.push`, `ch2scale.push`, `tbase.push` | knob presses (pressing ch1scale/ch2scale does nothing) | `5` = level, Enter = multi |
+| 37-52 | `ch1pos±`, `ch2pos±`, `hpos±`, `level±`, `multi±` (V0), `ch1scale±`, `ch2scale±`, `tbase±` | knobs; `+` = clockwise (odd codes: 37, 39 … 45 = `multi+`), `-` = counterclockwise (even codes) | `[ ]`, `, .`, Home/End, Del/Ins, ←↑ / →↓, `- =`, `; '`, PgUp/PgDn |
+
+The `+` direction: `tbase+` 500us → 200us, `ch1scale-` 5V → 10V (clockwise = finer scale).
+Phoenix ignores a knob step that comes within ~100 ms of the previous one. So the script sends steps
+250 ms apart.
+
+From a script:
+
+```bash
+$X key 'utility f1'                    # keys held 100 ms, 250 ms apart
+$X key 'tbase-*3 wait1000 ch1 multi+'  # *N repeats, waitN waits N ms
+$X key 'menu:3500 wait3000'            # name:MS = hold for MS ms (the dsomod HOTKEY needs 3 s)
+$X leds                                # LED byte written by phoenix (0x54 = RUN+CH1+CH2)
+```
+
+Direct QMP: `qom-set /machine/keypad key "<names>"`, `qom-get ... busy`.
+
+**Phoenix grabs the keypad:** after the first key event, `libanolis.so` calls
+`EVIOCGRAB`, and from then on no other program can read event0. dsomod works around this with
+`/usr/lib/dsomod/nograb.so`: the 60-dsomod install adds two lines to `/dso/app/app` that start
+phoenix with `LD_PRELOAD`, and the shim swallows only the `EVIOCGRAB` ioctl. So the HOTKEY
+watcher (Menu key, 3 s) opens the menu while phoenix runs too. On old installs without the shim,
+`dsomod keytest --stop` stops phoenix for the duration of the test.
+
+Scripted use (run the command inside the container, so the paths are the same as QEMU's):
+
+```bash
+suniv/run.sh --headless
+X="podman exec dsomod-suniv python3 suniv/sunivctl.py"
+$X wait 'spi_fpga_tn652'               # phoenix's modules are loaded
+$X sh 'cat /proc/mtd'                  # command in the root shell, returns the exit code
+$X screenshot build/suniv/shot.png     # LCD
+$X stopapp                             # stop phoenix + dbus (as UPK installers do)
+$X push ../build/dsomod/dsomod /tmp/dsomod   # file over the console (below)
+$X usb-unplug; $X usb-plug             # unplug / replug the USB stick (if booted with USB=...)
+# with USBNET=1: dsomod web http://127.0.0.1:8080/ (WEB=<port>), ssh -p 2223 admin@127.0.0.1 (admin/admin),
+#   SCPI TCP 127.0.0.1:5025 (SCPI=<port>)
+$X quit
+```
+
+**Model.** phoenix reads the model from the `Model=` line of `/cache/system.inf` (the name is not
+fixed in the program; `/dso/app/root` → `/cache`). The dump comes from a DSO2C10. To match the
+author's DSO2D15, the copy in the emulator was changed to DSO2D15 (the original is
+`/cache/system.inf.dso2c10` in the guest). On the D model the bottom bar shows the signal generator
+(G, 1 kHz 1.5 Vpp); the generator hardware is not modeled. `FRESH=1` goes back to the dump; to
+change it again:
+
+```sh
+$X sh 'sed -i "s/^\(\s*Model=\).*/\1DSO2D15/" /cache/system.inf; sync'   # then restart phoenix
+```
+
+`push` sends the file over the console with `uudecode`, in 256 KB chunks. Each chunk is checked
+with md5, and a corrupted chunk is sent again. The console has no flow control. While phoenix runs,
+it fills both the CPU and the console (gpio135 errors), so run `stopapp` before large files
+(3 MB ≈ 75 s).
+
+## Installing UPKs
+
+**As on the scope, from a USB stick:** `make usb` (`../out/*.upk` → `build/usb.img`), then
+`USB=1 suniv/run.sh --headless`. phoenix's own Update menu does the install (gpg, tar,
+Manifest). The install runs on the real kernel, the real MTD/UBIFS and the real rootfs:
+
+```bash
+$X key 'utility wait1500 f3 wait1500 f1'   # Utility → Update → Update Firmware: /mnt/udisk list
+$X key 'multi-'                            # V0 knob: multi- down, multi+ up
+$X key 'multi.push'                        # select the file → "Start update" on the right
+$X key 'f3'                                # Start update; reboots at the end
+$X wait 'dsomod-install: Done'
+```
+
+The list is alphabetical and opens with the first `.upk` selected (`..` is above it). The install
+log and the backups are written to the stick (`build/usb.img`). This is also the USB stick that
+kernel packages ask for.
+
+**Without a stick** (without USB=1): `push` + `../guest/usr/bin/emu-update` do the same steps
+(gpg → tar → `/dso/var/run/package` → the commands in the Manifest) from the console:
+
+```bash
+$X stopapp
+$X push ../out/dso3kb_dsomod_0.1.0.upk /tmp/p.upk
+$X push guest/usr/bin/emu-update /tmp/emu-update
+$X sh 'sh /tmp/emu-update /tmp/p.upk >/dev/null 2>&1' 20   # reboot -f at the end: the timeout is expected
+$X wait 'dsomod-install: Done'
+```
+
+Kernel packages write their backup to the USB stick and refuse to run without USB. If no stick is
+plugged in, you can mount a tmpfs in its place: `$X sh 'mkdir -p /mnt/udisk; mount -t tmpfs -o size=8m usbsim /mnt/udisk'`.
+
+## Testing the network kernel / `dsomod kernel`
+
+Booting it directly:
+
+```bash
+FRESH=1 KERNEL=../build/pkg_kernel/package/kernel/uImage suniv/run.sh
+```
+
+### With a real scope's backup and its own NAND chip
+
+The partitions of a full backup (`dsomod_backup/<serial>_…_full/`), joined in order, make up the
+scope's 128 MiB NAND. New production scopes use GD5F1GQ5UExxG; the model's default is Winbond.
+You must choose the chip: Hantek's old kernels and the unpatched network kernel do not boot on this
+chip (`docs/NETWORK.md`, "NAND chip matrix").
+
+```bash
+cat <backup>/mtd0_boot.bin <backup>/mtd1_cache.bin <backup>/mtd2_dtb.bin \
+    <backup>/mtd3_kernel.bin <backup>/mtd4_rootfs.bin <backup>/mtd5_data.bin > build/devnand.bin
+NAND=build/devnand.bin EEPROM=<backup>/eeprom.bin \
+  QEMU_EXTRA="-global spi-nand.jedec-id=0xc85100 -global spi-nand.oob-size=128" suniv/run.sh --headless
+```
+
+The same flow as on the scope: boot with the stock kernel, write with kflash, reboot.
+
+```bash
+FRESH=1 suniv/run.sh --headless
+$X wait 'spi_fpga_tn652'; $X stopapp
+$X push ../build/dsomod/dsomod /tmp/dsomod
+$X push ../build/pkg_kernel/package/kernel/uImage /tmp/uImage
+$X sh 'chmod +x /tmp/dsomod; mkdir -p /etc/dsomod; /tmp/dsomod kernel flash /tmp/uImage --backup /tmp/kbak.uImage --backup-once /etc/dsomod/kernel_orig.uImage' 300
+$X sh 'sync; reboot'
+podman logs dsomod-suniv | grep 'Booting kernel'      # which image was loaded
+```
+
+## Measurement FPGA (SPI1)
+
+Gowin GW2A(R)-18 (IDCODE `0x0000081B`), two ports on SPI1. There is no documentation; the notes
+below come from `spi-fpga-tn652.ko` and from the (stripped) code of phoenix 20250418. Addresses are
+phoenix's virtual addresses (file offset + 0x10000).
+
+**Configuration port, CS1** (`hantek-dso-fpga-cfg`). `load_fpga_kb.sh` → `cfg_fpga` → the
+`tn652_fpga` driver loads `psram_board_test.fs.bin` (907418 bytes) over Gowin SSPI. Each
+command is a separate CS frame, with 1-byte empty "clock" frames between them:
+
+| Command | Model |
+|---|---|
+| `11` READ ID | the next frame (or bytes 4-7 of the same frame) reads the IDCODE |
+| `15` ENABLE CONFIG | CONF_DONE goes low, writing is enabled |
+| `3B` WRITE SRAM | the following frames are the bitstream (in 20480-byte pieces); the `FFFF A5C3` sync is searched for |
+| `3A` DISABLE CONFIG | if the sync was seen and ≥ 500 bytes arrived, CONF_DONE (PE6) = 1 |
+
+A falling edge on PE5 (nCONFIG) clears the configuration. The driver waits 10 ms for CONF_DONE.
+If it does not come, the driver prints "FPGA CONFIGURE timeout" and does not release PE7 (gpio135).
+Then every SPI access by phoenix fills the console with sysfs errors. That is why the model accepts
+the bitstream; as on the real scope, there is no `gpio135` error.
+
+**Operating port, CS0** (`hantek-dso-fpga`, `/dev/spidev1.0`, 50 MHz). Phoenix does every access
+with a single full-duplex `SPI_IOC_MESSAGE` (`c32b8`) and drives PE7 0 → 1 around it:
+
+| tx | Operation | phoenix |
+|---|---|---|
+| `A8 rr hh ll` | write register `rr` = `hhll` (phoenix keeps a shadow copy) | `bf6a8`, 32 bit: `bf6f8` |
+| `A0 rr<<2 x x ...` | read register: rx[2..3] = `rr` (little endian), then `rr+1`... | `bf3f0` (16), `bf43c` (32), `bf4a4` (64) |
+| `A4 00 00` | command | `bf3bc` |
+| `A9 ...` | bulk write, in 2048-byte pieces | `bf2d4` |
+| `op a2 a1 a0 p0 p5 ...` | bulk read from the measurement memory, length n + 16, data from rx[16] | `bf238` |
+
+The bulk read op comes from the mode argument of `bf238`: 0 → `A1`, 1 → `A2`, 5 → `A3`, 3 → `A5`, 4 → `A7`.
+
+Known registers (read and written registers are separate spaces):
+
+| Register | Meaning | phoenix |
+|---|---|---|
+| read 17 / write 30 | self test: writes `0x5A5A` to 30, reads it back from 17 ("fpga ok") | `9da60` |
+| read 10 | FPGA version: if `& 0x7F00` = `0x4000`, the fine gain unit is `0x8000` (Q15) and 0x44/0x46 = 0; otherwise the unit is 1024 (Q10) and 0x44 = zero × (1024 − gain). Used only in the gain path. The model returns 0 (the real value is unknown) | `c0040`, `b7bb8`, `b7bd4`, `bb774` |
+| read 13 | status: bit 11 FPGA PLL locked, bit 6 ADC PLL locked; bit 1 **data ready**; bit 0 **triggered** ("TD" / "AUTO" label in Auto); field bits 7-10 = state (1 pre-trigger filling → "ARM1", 2 waiting for trigger → "READY", > 2: scan/roll starts); bits 2-4 are added to the read start (probably the trigger's position inside an 8-byte group); bits 13 and 14 (inverted) are read too, their meaning is unknown | `b6004`, `56994`, `b5f74`/`b5fa4`/`b5fd4`, `5c378`, `b602c` |
+| read 14, 15 | normal: address where the capture ended (in 8-byte units); scan/roll: ring write pointer / second pointer (always seen as 0) | `b9ba0` |
+| read 26, 28 (32 bit) | deep memory: 24-bit addresses that wrap at 8 MiB | `b9b44` |
+| write 0x00 | bit 2 CH1 on, bit 3 CH2 on; bits 0-1: 2 dual channel, 3 single channel (at slow rates), 0 at fast rates | |
+| write 3:2 | 125 MHz / sample rate − 1, at slow rates (2.5 kSa/s = `0xC34F`) | |
+| write 0x0f:0x0e:0x0d | **pre-trigger** time, in 125 MHz clock (8 ns) units, 48 bit | |
+| write 0x12:0x11:0x10 | **post-trigger** time, same unit. With 4K memory the capture is 4080 samples: at D=0, 2048 pre + 2032 post; the horizontal position (D) moves time from one to the other, and the total stays the same (5 µs/div: `0x1400`+`0x13D8`, D=3.7 µs: `0x1231`+`0x15A6`) | |
+| write 0x13 / 0x14 | CH1 trigger level, ADC code: (L, L−7) / (L+7, L), 7 codes of hysteresis | |
+| write 0x15 / 0x16 | CH2 trigger level, same layout | |
+| write 0x1f | bits 2-3 source (0 CH1, 1 CH2, 2 external, 3 Line), bits 5-6 slope (0 rising, 1 falling, 2 both) | |
+| write 0x27 / 0x3e | CH1 / CH2 zero: bits 4-15 = 128 + position (ADC code, 25 per division, signed); bit 0 is written too (1) | `b7c90` |
+| write 0x40 / 0x41 | CH1 / CH2 fine gain (0x7b / 0x7c get the same value), Q15: from calibration (`cali.dat`), between 0.7 and 1.1, in 1/30 steps; separate tables for single and dual channel; `0x8000` at GND | `bb7ec`, `ba908` |
+| write 0x44 / 0x46 (32 bit) | CH1 / CH2 offset term (see read 10) | `bb7ec` |
+| write 0x73 / 0x72 | CH1 / CH2 offset DAC (16 bit, `0x8000` is the middle): from the calibration tables and the position; 0x74 / 0x75 for four-channel models | `c0174`, `ba658` |
+| write 0x7a | front-end relays and gain, CH1 low byte, CH2 high byte (below) | `c0134`, `c35f4`, `c365c`, `c376c`, `c3860` |
+| write 0x2c | bit 0 **Auto** (the FPGA triggers by itself; 0 in Normal and Single), bit 2 **scan** (YT, ≥ 100 ms/div), bit 1 **roll** (Horizontal → Mode → ROLL) | |
+| write 0x2f | bit 7: Force Trig pulse (0x80, then 0) | |
+| write 0x7f | start the next capture (once per capture; once in Single) | `b5f44` |
+
+The measurement memory holds CH1/CH2 bytes interleaved. Phoenix reads a channel from base + channel
+address (normal: CH1 `0x012080`, CH2 `0x012081`), so the address's oddness selects the channel and
+address / 2 selects the sample. In normal mode the loop (`5aac8` → `b93e4`) waits for data ready in
+13, reads 13, 14 and 15, then fetches 4000 samples per channel (~11 times per second). In scan and
+roll it reads only the new part of the `0x14000`-byte ring: from the last pointer up to 14 (`b9a44`).
+Phoenix's capture mode (`0x9b96f8 + 48`) is 2 in scan: when 4000 samples are full, it starts a new
+capture with 0x7f (`5c594`), the ring fills again from the start, and the screen is redrawn from left
+to right. In roll it is 1: the ring is read without stopping, and the trace moves left.
+If one read returns more than 4000 samples, phoenix prints "roll get data too much" and trims the
+data (`ba178`).
+
+**Front end** (0x7a, CH1 bits; CH2 has the same bits 8 bits higher, except ×2.5). Phoenix converts
+the V/div index (2 mV .. 10 V = 2 .. 13) to bits with the table at `0xdaa90` (`bb990`):
+
+| Bit | Meaning |
+|---|---|
+| 1 | ÷50 attenuator (500 mV/div and up) |
+| 2 | coupling: 1 DC, 0 AC |
+| 3-5 | gain: 20 mV/div × 1, 2, 2.5, 0.5, 5, 0.25, 10 (codes 0-6); 7 = input grounded (GND) |
+| 6 (CH2: 7) | 0 = extra ×2.5 (2 mV/div only) |
+| 0 (CH2: 8) | 1 at GND, otherwise a flag from the channel settings (most likely BW 20M; not verified) |
+
+So 2 mV = (0, 5, ×2.5), 5 mV = (0, 5), 10 mV = (0, 3), 20 mV = (0, 0), 50 mV = (0, 2),
+100 mV = (0, 4), 200 mV = (0, 6), 500 mV = (÷50, 3), 1 V = (÷50, 0), 2 V = (÷50, 1),
+5 V = (÷50, 4), 10 V = (÷50, 6). An off channel is kept at the 10 V setting. Phoenix corrects the
+remaining error with calibration: `/dso/app/root/cali.dat` (2172 bytes, specific to each scope)
+holds both ends of the offset DAC and the fine gain for each channel and range. "Fine" V/div is
+phoenix's own scaling and writes nothing to the FPGA. With one channel on, the memory holds only
+that channel (one sample per byte; phoenix reads 4000 bytes from 14 × 8 − 4032), and at fast time
+bases the rate goes up to 1 GSa/s.
+
+In normal mode phoenix computes the read start from 14 (`b9854`): start = 14 × 8 − 8064
+(at D=0; 4000 samples, trigger in the middle). So the FPGA ends the capture at 14 when the
+post-trigger time runs out, and the trigger sample is 2032 samples (D=0) before that. When a delay
+is set, phoenix does not change the read address; it changes only the pre/post-trigger times.
+
+**Model** (with `acquire` on, the default; test signals on the inputs: on CH1 a sine with
+amplitude `sine-mv` (1.5 V), on CH2 a square between 0 V and `square-mv` (2 V), at frequency
+`freq-millihz` (1 kHz)):
+
+* Sample period = (pre + post) × 8 ns / 4080; if neither is set, the 3:2 divider (booting in roll).
+* At normal time bases the capture runs on the virtual clock: 0x7f → pre-trigger fills (state 1) →
+  waiting for trigger (state 2) → post-trigger fills → data ready, bit 0 = whether it was a real
+  trigger. Trigger: the first moment the source's test signal crosses the level with hysteresis,
+  computed analytically (asin for the sine) and snapped to the sample grid. In Auto, if there is no
+  trigger within 100 ms, the model triggers by itself (the trace drifts, "AUTO"). In Normal/Single
+  it waits ("READY"). Force triggers at once. The external and Line sources have no signal, so they
+  never trigger. Bulk reads are timed relative to the trigger moment. The trigger sample is at
+  14 × 8 − 2 × the number of post-trigger samples; this address is locked when the capture ends
+  (scrolling works in STOP).
+* In scan/roll the ring pointer advances with the virtual clock (from zero when 0x2c or 0x7f is
+  written), the field reads "> 2", and there is no trigger. A ring position is converted to the time
+  it was taken, so the signal runs without breaks across reads, ring wraps and restarts.
+* The front end is assumed calibrated: V/div comes from 0x7a (table above), 0 V is at the channel's
+  zero code (0x27/0x3e), one division is 25 codes; codes are clipped to 0-255. AC removes the mean
+  (square ±1 V), GND makes the input 0 V. The offset DAC and fine gain (0x72/0x73, 0x40/0x41,
+  0x44/0x46) are received but not used: the assumption is that on the real scope, calibration makes
+  them correct the analog error fully. Trigger levels are ADC codes, so the trigger works on this
+  scale too.
+* With one channel on (0x00 bit 2/3), the memory address is the sample directly, with that
+  channel's signal.
+  Other registers read 0 (changed with `poke`).
+
+```bash
+QEMU_EXTRA="-global hantek-dso-fpga.debug=1" suniv/run.sh --headless   # every frame to podman logs
+QEMU_EXTRA="-global hantek-dso-fpga.freq-millihz=700" ...  # 0.7 Hz for slow time bases
+$X qom /machine/fpga freq-millihz 50000    # can also change while running (50 Hz)
+$X qom /machine/fpga sine-mv 5             # CH1 sine amplitude 5 mV (to try 2 mV/div)
+$X qom /machine/fpga square-mv 3300        # CH2 square 0 .. 3.3 V
+$X qom /machine/fpga acquire false         # data ready goes low, the trace is not updated ("-global ...acquire=off")
+$X qom /machine/fpga status 0x842          # base value of 13
+$X qom /machine/fpga poke 26=0x100         # read value of any register
+$X qom /machine/fpga poke                  # non-zero ones: "0x0d: rd 0x09c2 wr 0x8000" (rd = what phoenix sees)
+GDB=1234 suniv/run.sh --headless; gdb -batch -x suniv/fpga-trace.py   # phoenix's calls
+```
+
+`fpga-trace.py` sets gdb breakpoints on the helpers above and writes every call, with its arguments
+and caller address, to `build/suniv/fpga-trace.log` (`FT_SECONDS=60`). The addresses are for phoenix
+20250418 (installed by the 0.1.0 UPK, md5 `c2a4d091…`). The phoenix in the `FRESH=1` factory dump is
+a different version, and the breakpoints do not hit there. If gdb exits without detaching, QEMU keeps
+the breakpoints and the VM stays in the "debug" state at the next hit: `gdb -batch -ex 'set architecture arm'
+-ex 'target remote 127.0.0.1:1234' -ex detach` clears this (the script does it itself).
+
+## Verified (2026-12-06)
+
+* **Stock firmware** (DSO2C10 dump):
+  * Kernel 5.2 boots. The NAND says "Winbond SPI NAND was found", and 6 MTD partitions show up.
+  * UBI attaches with fastmap, UBIFS recovery runs, and the rootfs mounts.
+  * The phoenix GUI shows at 800x480 on VNC (Hantek title, grid, CH1/CH2, "Hardware initialize" progress).
+  * The login prompt comes in about 7 s. Before the TCON vblank model, DRM hung for 30 s.
+* **Network kernel** (`Linux-5.2.0-licheepi-nano+net`, XZ, 2475688 bytes):
+  * Boots with the scope's DTB. TCP/UDP are present; UBI/UBIFS and phoenix work the same as on the stock kernel.
+  * The stock `.ko` files (spi_fpga_tn652, afg3050_kbd, usbtmc) load without a version mismatch.
+* **`dsomod kernel` on the real spinand driver** (not on nandsim):
+  * `info` and `check` show the partition correctly (mtd3, 6 MiB, 128 KiB blocks, 0 bad blocks).
+  * `flash` erased 24 blocks, wrote them and verified them. The backup came out byte-for-byte
+    identical to the platform-tools uImage (the FEL recovery image).
+  * On reboot the network kernel booted. After writing back from `kernel_orig.uImage`, the stock
+    kernel booted (stock, network, stock: a full round trip).
+* `reboot`: clean shutdown, watchdog reset, the kernel is loaded again from NAND.
+* A 3.5 MiB uImage is rejected, as U-Boot does; no output reaches the console (it does not boot on the scope either).
+* **Front panel**:
+  * The stock `fpga_i2c_kb.ko` gets the PE4 interrupt (`sunxi_pio_edge 36 Edge msp430`) and reads every code.
+  * Phoenix reacts to the keys: CH1 and Utility menus, language change with F1, Help screens,
+    AutoSet, Run/Stop, Single.
+  * The knobs work: time/div 500us → 1ms → 2ms → 5ms; V/div 5V → 10V.
+  * Phoenix writes the LEDs (0x54).
+  * `dsomod menu` can be used with the panel alone: select with the V0 knob, enter with a V0 press, go back with Menu.
+  * HOTKEY: while phoenix runs (with nograb.so), holding the Menu key for 3.5 s opens the menu.
+    Holding it for 6 s and releasing it does not close the menu either (the menu waits for the keys to be released).
+    Exit → "Leaving dsomod..." → reboot → phoenix.
+* **SCPI over the network** (nograb.so → `pscpi.c`, `USBNET=1`): phoenix's own parser works without
+  USB plugged in. `dsomod scpi '*IDN?'` works, and channel/time base/trigger/acquire/DDS queries and
+  settings show on the screen. `:SYSTem:ERRor?` returns the error, and the front panel does not lock.
+  `:MEASure:CHANnel1:ITEM? VPP` takes ~1 s (phoenix's own 600 ms wait) and also answers while RUN is
+  stopped. The web's `#MEAS` path fetches 32 values for 5 channels in ~0.1–0.2 s, and the values match
+  the ITEM? answers. The web page, tested with headless Chrome: Settings, Generator, Measure, SCPI
+  console (Tab completion, error reading, binary answers), full screen and `?view&values`. During an
+  SCPI bulk query that takes 15 s, the screen keeps streaming (child process).
+  TCP 5025 (the QEMU running at that time had no forward, so through an SSH tunnel `-L 15025:127.0.0.1:5025`):
+  `*IDN?`, query/setting, a combined query with `;`, two commands + CRLF in the same packet, `:SYSTem:ERRor?`,
+  factory command → -113, `:WAVeform:DATA:ALL?` packets + `\n`, a 5000-byte line was dropped,
+  30 connect-query-close cycles 30/30, 8 parallel connections, the 9th was refused. When the web
+  server stopped, the open connection closed and no child process was left. While the dsomod menu is
+  open (no phoenix), the connection closes at once.
+* **UPKs** (`push` + `emu-update`, starting from the factory dump):
+  * `dso3kb_dsomod_0.1.0.upk`: official 20250418 + 5 mods; `/dso/app/app` is patched, phoenix
+    runs with `LD_PRELOAD=nograb.so`, the watcher and dsomod-net run.
+  * `dso3kb_dsomod_kernel_net.upk` (USB = tmpfs): backups verified, 24 blocks written and
+    verified; the network kernel booted, and the stock `.ko` files, phoenix and the panel work.
+  * `dso3kb_dsomod_uninstall.upk`: the mods are gone, `/dso/app/app` has the same md5 as the official
+    file; with the network kernel installed, `/etc/dsomod/kernel*` is kept.
+  * `dso3kb_dsomod_kernel_stock.upk`: wrote the kernel back from the scope's own backup, `/etc/dsomod`
+    was deleted, and the kernel partition is byte-for-byte identical to the factory dump.
+* **EEPROM** (`EEPROM=<file>`): `dsomod eeprom-dump` read the 256 bytes through the real sun6i I2C
+  driver, and the md5 matches the file; phoenix's startup did not change.
+* **USB** (`USB=1`, the stock kernel's own `musb-hdrc` sunxi driver):
+  * When `usb_bord_mount.sh` switches to host mode ("Changing dr_mode to 1"), the stick is detected
+    as **high-speed**: usb-storage, `sda: sda1`, and mdev mounts it on `/mnt/udisk` (about 2 s).
+    The USB icon shows in phoenix's bottom bar.
+  * Phoenix's **Utility → Update → Update Firmware** list shows the 5 UPKs on the stick.
+    `dso3kb_dsomod_0.1.0.upk` was installed from there: phoenix's own gpg/tar steps, "Updating..."
+    progress, 5 mods, reboot; the install log was written to the stick.
+  * `dso3kb_dsomod_backup.upk` also ran from the Update menu: a 157 MB backup was written to the stick
+    (about 6 min). After the reboot, all 39 files read back from USB match `MD5SUMS`;
+    the mtd0-3 and mtd5 copies are byte-for-byte identical to the NAND image on the host.
+  * Plug/unplug (`usb-unplug` / `usb-plug`): mdev unmounts and mounts again. Unplugging during a read:
+    I/O errors, a clean "USB disconnect", and the kernel and QEMU stay up.
+  * `dsomod_menu` trigger file: put into the image while the stick was unplugged; when the stick was
+    plugged in, the dsomod menu opened and the file became `dsomod_menu.used`.
+  * Hub: without `port=1`, QEMU puts a full-speed `usb-hub` in between by itself. The hub and the
+    stick behind it enumerated too (`usb 1-1.1`).
+* **USB Ethernet** (`USB=1 USBNET=1`: hub, with the stick and `usb-net` behind it): the 0.1.0 and
+  network kernel UPKs were installed from the Update menu. On the network kernel, `cdc_ether` → `usb0`;
+  dsomod-net got a DHCP lease (10.0.2.15) and started dropbear. From the host, `ssh -p 2223` logged in
+  with a key, and the password was refused. 2 MB went each way (md5 matches, 4 MB in 5.6 s).
+  Details: `../docs/NETWORK.md`.
+  * This test found a bug in the model, and it was fixed. Interrupt endpoints were processed without
+    waiting for RXINTERVAL. The notification endpoint of `usb-net` never returned NAK, so there were
+    hundreds of thousands of MUSB interrupts per second (load 9 in the guest, DHCP took 8 min). Now
+    there is one transaction per interval: ~32 interrupts/s, and hub + stick + network are detected in ~2 s.
+* **Measurement FPGA / traces**: from the factory boot on, phoenix gets past "Hardware initialize"
+  and draws the traces of both channels.
+  * The time base behaves physically: at 50 µs/div one period of 1 kHz takes 20 divisions
+    (the screen is 16 divisions); at 10 ms/div the trace is a compressed band. Run/Stop freezes the trace.
+  * 100 ms/div YT = scan: the new sweep writes over the old trace from left to right, with a gap between them.
+  * Horizontal → Mode → ROLL: the trace moves left without breaks (0.7 Hz, ~395 px in ~0.8 s), and
+    there is no "too much" warning. XY mode is correct too (CH1 sine × CH2 square = two horizontal lines).
+* **Trigger** (edge):
+  * The trigger point is on the trigger marker on the screen, within 1 px: at 500 µs/div, 5 µs/div (50 MSa/s),
+    100 ns/div (500 MSa/s) and 20 ns/div, where phoenix does sin(x)/x interpolation; also at 20 ms/div
+    in a normal capture.
+  * Source CH1/CH2, slope rising/falling: the crossing is exactly on the level line. Together with the
+    front end: 500 mV/div, CH1 zero 40 steps down (code 138), T 300 mV = code 153: the rising crossing is
+    1 px from the marker. external: no trigger; "AUTO" and a drifting trace in Auto.
+  * In Auto, with the level outside the signal, the trace has a different phase in every frame ("AUTO");
+    with the level inside the signal, it is steady, "TD".
+  * In Normal, with the level outside the signal: "READY" and a frozen screen; each Force gives one frame;
+    Single takes one frame and goes to STOP. In STOP, horizontal scrolling moves the trace together with the marker.
+  * Horizontal position: at D = 3.7 µs / 0 / −8.8 µs the trigger point stays with the marker (362/399/487 px),
+    and the period does not change.
+* **Front end** (measured on the screen, 50 px/division):
+  * Default (1 V/div): the CH1 sine is ±1.49 divisions around its marker (+2 divisions), the CH2 square is
+    −2.02 .. 0 divisions (0 V at the marker, 2 V two divisions up).
+  * V/div: CH1 at 2 V ±0.77; at 500 mV, from −1 division to the top of the screen; CH2 at 500 mV −2 .. +2;
+    a 5 mV sine is ±1 division at 5 mV/div and ±2.5 divisions at 2 mV/div (the ×2.5 stage).
+  * Position: 20 steps = 20 codes; the marker and the trace move 0.8 divisions together.
+  * CH2 AC: the square is ±2 divisions around the marker (500 mV/div); GND: a flat line at the marker.
+  * Single channel: CH1 alone at 200 µs and 50 ns/div (1.00 GSa/s, 4 MHz: period 250 px) and CH2 alone
+    at 50 ns/div (1 GSa/s) are correct. With two channels, 500 MSa/s. Scan (100 ms/div, 2 Hz) did not change.
+
+* **Real WiFi dongle** (`HOSTUSB=0cf3:9271`, AR9271): high-speed detection, `ath9k_htc` firmware
+  load (control transfers), HTC (interrupt + bulk endpoints), `wlan0`, `iw scan` 8 BSS.
+  Idle MUSB interrupts ~1.6/s. After the guest loads the firmware, the device's `bcdDevice` becomes
+  ff.ff. When QEMU releases the device, the host detects it again under a new number, with "device
+  firmware changed". The same happens on a guest reboot (verified), and worse: the PC's ath9k_htc can
+  load the firmware again on top of the running firmware and hang, and the next QEMU start then waits
+  for it and hangs too (`qemu-system-arm` in D state, `ath9k_hif_usb_disconnect`; recovery: unplug and
+  replug the dongle). **Safe shutdown with the AR9271:** run `rmmod ath9k_htc` in the guest before you
+  quit QEMU or reboot the guest. When the driver is removed, it sends a reboot command to the firmware,
+  and the firmware returns to ROM. QEMU's reset is then a clean reset on the PC with the same number,
+  and the PC's driver takes the dongle back without problems (verified). Installing UPKs without the
+  dongle is easiest (emu-update does `reboot -f`).
+  TR: after `iw reg set TR`, `iw list` shows channels 12-13 enabled at 20 dBm and 14 disabled.
+  RT5370 (`HOSTUSB=148f:5370`): `rt2800usb`, `wlan0`, `rt2870.bin` when the interface comes up, `iw scan`
+  6 BSS; idle ~42 interrupts/s (rt2x00 link tuning).
+
+## Gaps
+
+* **FPGA**: the measurement path gives test signals only.
+  * Edge trigger only: the other types (Type menu), holdoff and 0x0a (`0x007c`, meaning
+    unknown) are ignored. The threshold the hysteresis is set from is a guess (not verified on a scope).
+    The Auto timeout (100 ms) is a guess.
+  * The front end is assumed calibrated: the offset DAC (0x72/0x73) and fine gain (0x40/0x41, 0x44/0x46)
+    do not affect the trace, so phoenix's calibration (`cali.dat`) or Self Cal cannot be tested
+    here. No bandwidth limit: BW 20M (most likely 0x7a bit 0/8) is ignored, and at fast
+    time bases phoenix's sin(x)/x draws ringing at the square's edges. AC coupling removes the mean
+    fully (no low-frequency corner, no tilt).
+  * The FPGA version (read 10) reads 0. So phoenix takes the "old FPGA" path and writes a value to
+    0x44/0x46 that does not fit the Q15 gain (the model does not use it). The real version is unknown;
+    since the gain table is Q15, it is most likely `0x40xx`.
+  * If an off channel is the trigger source, the model sees that channel with phoenix's off-channel
+    setting (10 V/div), and the level is never reached ("AUTO"); how the real scope behaves is unknown.
+  * Deep memory (above 4K: 26/28, 8 MiB ring) and bits 2-4 of 13 (trigger position inside the sub-group)
+    are not modeled; there is no real data for measurements and decoding.
+  * When the source changes, phoenix does not write the new source's level registers until the level
+    knob is turned. The model follows the registers, so in the meantime it triggers with the old level
+    (this may be the same on the real scope; not verified).
+  * When booting in roll, the top bar shows "0.00Sa/s" (phoenix does not write 0x0d-0x0f in that case;
+    how it looks on a real scope is unknown).
+* The **EEPROM** has no contents: phoenix can read calibration from it, so an empty EEPROM was not
+  made the default. A real dump is given with `EEPROM=<file> suniv/run.sh` (its copy is
+  `build/suniv/eeprom.bin`; `EEPROM=1` reuses that copy). What the guest writes stays in memory until
+  QEMU exits and is not written back to the file: QEMU's block layer rounds a 256-byte file up to 512,
+  and at24c does not accept that.
+* The MSP430 status read through `/dev/msp430` (write `00 80` + read) returns zeros; the real contents are unknown.
+* **USB**: host role only. In the device (gadget) role the registers exist, but nothing goes out on
+  USB. No DMA (the sunxi driver does not use it either; it uses PIO). Isochronous transfers were not tried.
+  QEMU reaches devices behind a hub directly by address; split transactions and the hub address registers
+  (TXHUBADDR/PORT) are ignored. A real USB device can be attached with `HOSTUSB=` only to the root port,
+  and only alone (a high-speed device cannot sit behind the full-speed `usb-hub`).
+* When QEMU is closed, the stick stays mounted: the "FAT-fs: Volume was not properly
+  unmounted" warning on the next plug-in is expected.
+* **BROM/SPL/U-Boot are not run** (they are emulated, as described above).
+* SPI-NAND writes are slow: in emulation a 2.4 MB kernel flash takes about 70 s. This time does not
+  reflect the speed on the scope.
+
+## Files
+
+* `qemu/`: new files copied into the QEMU source tree (`hw/arm`, `hw/intc`, `hw/misc`,
+  `hw/ssi`, `hw/block`, `hw/display`, `hw/input`, `hw/usb`, `include/hw/...`).
+* `patches/`: fixes to QEMU's own files.
+  * `0001-usb-storage-short-pad.patch`: when the SCSI answer was shorter than the CBW asked for,
+    usb-storage padded the rest of the packet with zeros up to **the whole packet**, not up to the
+    CBW's remaining length. EHCI/xHCI give the device room for the remaining URB, so the bug does not
+    show there. MUSB, however, gives wMaxPacketSize (512): 512 bytes came back for a 96-byte
+    REQUEST SENSE, and Linux got `-EOVERFLOW` and reset the device.
+* `apply-overlay.sh <qemu-src>`: copies the files, adds the Kconfig and meson entries
+  ("# dsomod: suniv machine" marker; they are refreshed when the additions change), applies
+  `patches/*.patch` once, and writes `configs/devices/arm-softmmu/suniv.mak` (usb-storage and usb-hub included).
+* `build-qemu.sh`: downloads/unpacks (`../dl/qemu-11.1.4.tar.xz`), applies the overlay, and builds
+  `arm-softmmu` with only this machine (`--without-default-devices`).
+* `run.sh`, `sunivctl.py`: running and scripted use.
